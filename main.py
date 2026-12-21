@@ -21,6 +21,7 @@ import structlog
 import gateway_assertion
 import alarm_actions
 import rule_log
+import time_profiles
 import rule_log_api
 import alarm_types
 import help_tickets
@@ -383,7 +384,12 @@ async def _match_policy(db, ticket):
                 continue
         # WS6: time-scoped policies (e.g. a night-shift matrix) only match in-window.
         aw = p.active_window or {}
-        if aw and not _in_time_window(aw.get("days"), aw.get("start"), aw.get("end"), aw.get("tz", "UTC")):
+        if aw.get("profile_id"):
+            # A shared time profile (clause 156); a profile that has gone matches never.
+            profile = await time_profiles.load(db, aw["profile_id"])
+            if not profile or not time_profiles.active(profile["windows"], profile["timezone"]):
+                continue
+        elif aw and not _in_time_window(aw.get("days"), aw.get("start"), aw.get("end"), aw.get("tz", "UTC")):
             continue
         return p
     return None
