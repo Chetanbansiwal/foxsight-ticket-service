@@ -218,6 +218,14 @@ _FAILED = {"actuate_relay": "Relay output was not switched", "webhook": "Webhook
            "camera_settings": "Camera settings were not changed"}
 
 
+LABELS = {"actuate_relay": "Switch relay output", "webhook": "Call webhook", "goto_preset": "Move camera to preset",
+          "bookmark": "Add bookmark", "camera_settings": "Change camera settings"}
+
+
+def failed(said: str) -> bool:
+    return any(said.startswith(f) for f in _FAILED.values())
+
+
 async def run(action, ticket, db) -> str:
     """Do it; the sentence for the timeline, whatever happened."""
     try:

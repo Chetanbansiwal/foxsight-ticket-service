@@ -20,6 +20,8 @@ from sqlalchemy.orm import selectinload
 import structlog
 import gateway_assertion
 import alarm_actions
+import rule_log
+import rule_log_api
 import alarm_types
 import help_tickets
 
@@ -583,7 +585,10 @@ async def _fire_level(db, ticket, level, now):
             # Programmed response (WS4, clause 50.8): relay, webhook, PTZ preset,
             # bookmark, camera settings. What happened — or why not — goes into
             # the timeline, where the operator handling the alarm can see it.
-            _note(db, ticket, await alarm_actions.run(a, ticket, db), now, await _system_actor(db))
+            said = await alarm_actions.run(a, ticket, db)
+            _note(db, ticket, said, now, await _system_actor(db))
+            await rule_log.note(db, kind="action", rule=await _policy_name(db, ticket), step=f"Level {ticket.escalation_level}: {alarm_actions.LABELS.get(a.action_type, a.action_type)}",
+                                outcome="failed" if alarm_actions.failed(said) else "done", detail=said, ticket_id=ticket.id, camera_id=ticket.camera_id, at=now)
 
     if notified:
         try:
@@ -616,6 +621,11 @@ async def _fire_level(db, ticket, level, now):
         from_status=ticket.status, to_status=ticket.status, changed_by_user_id=await _system_actor(db),
         reason=f"Escalation L{ticket.escalation_level} fired → {len(notified)} recipient(s)",
         changed_at=now))
+    await rule_log.note(db, kind="escalation", rule=await _policy_name(db, ticket), step=f"Level {ticket.escalation_level}",
+                        outcome="done" if notified else "failed" if recips else "skipped",
+                        detail=(f"{len(notified)} people to notify" if notified else
+                                "Nobody to notify: the people this level names are not set, or none can see this camera" if recips else "This level notifies nobody"),
+                        ticket_id=ticket.id, camera_id=ticket.camera_id, at=now)
     if (ticket.escalation_level or 0) > 1:
         await _announce("escalated", ticket)
     logger.info("Escalation level fired", ticket_id=ticket.id,
@@ -623,17 +633,36 @@ async def _fire_level(db, ticket, level, now):
     return notified
 
 
+async def _policy_name(db, ticket) -> str:
+    try:
+        return (await db.get(EscalationPolicy, ticket.escalation_policy_id)).name
+    except Exception:
+        return "Escalation rule"
+
+
 async def _start_escalation(db, ticket):
     """On a new alarm: match a policy, set level 1, schedule the next level, fire L1.
     No-op if no policy matches. Best-effort — never breaks alarm creation."""
     try:
+        if ticket.organization_id is None:
+            # Where the database names the organisation (a trigger fills it in on
+            # a multi-organisation installation), read it back before matching:
+            # in memory it is still empty, and an empty organisation matched no
+            # rule of the organisation's, so local alarms there notified nobody.
+            await db.flush()
+            await db.refresh(ticket, ["organization_id"])
         policy = await _match_policy(db, ticket)
         if not policy:
+            await rule_log.note(db, kind="escalation", rule="No escalation rule", step="Alarm raised", outcome="skipped",
+                                detail="No escalation rule matches this alarm's type, severity and camera, so nobody was notified by a rule.",
+                                ticket_id=ticket.id, camera_id=ticket.camera_id)
             return
         levels = sorted(
             (await db.execute(select(EscalationLevel).where(EscalationLevel.policy_id == policy.id))).scalars().all(),
             key=lambda l: l.level_no)
         if not levels:
+            await rule_log.note(db, kind="escalation", rule=policy.name, step="Alarm raised", outcome="skipped",
+                                detail="The rule matched but has no levels.", ticket_id=ticket.id, camera_id=ticket.camera_id)
             return
         now = _time.time()
         ticket.escalation_policy_id = policy.id
@@ -777,6 +806,7 @@ async def lifespan(app: FastAPI):
     await _ensure_default_policies()
     # WS1: the escalation scheduler — ticket-service's first background worker.
     escalation_task = asyncio.create_task(_escalation_scheduler_loop())
+    asyncio.create_task(rule_log_api.prune_loop())
     # WS6: SLA-breach detector.
     sla_task = asyncio.create_task(_sla_breach_loop())
     # Organisations created later (T3 provisioning) get their catch-alls too.
@@ -804,6 +834,7 @@ app = FastAPI(
 )
 app.include_router(alarm_types.router)
 app.include_router(help_tickets.router)
+app.include_router(rule_log_api.router)
 
 # ============================================================================
 # HEALTH CHECK
