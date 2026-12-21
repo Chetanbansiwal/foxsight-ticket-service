@@ -21,6 +21,7 @@ import structlog
 import gateway_assertion
 import alarm_actions
 import alarm_types
+import help_tickets
 
 # Import shared modules - using installed vms-shared package
 from database import db_manager, get_db, get_db_session, get_redis
@@ -802,6 +803,7 @@ app = FastAPI(
     lifespan=lifespan
 )
 app.include_router(alarm_types.router)
+app.include_router(help_tickets.router)
 
 # ============================================================================
 # HEALTH CHECK
