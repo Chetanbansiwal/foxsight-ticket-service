@@ -679,7 +679,7 @@ async def _fire_level(db, ticket, level, now):
 
     db.add(TicketStateHistory(
         id=str(_uuid.uuid4()), ticket_id=ticket.id,
-        from_status=ticket.status, to_status=ticket.status, changed_by_user_id=1,
+        from_status=ticket.status, to_status=ticket.status, changed_by_user_id=await _system_actor(db),
         reason=f"Escalation L{ticket.escalation_level} fired → {len(notified)} recipient(s)",
         changed_at=now))
     logger.info("Escalation level fired", ticket_id=ticket.id,
@@ -989,7 +989,7 @@ async def create_ticket(
 
         # Create initial state history
         # Use authenticated caller if available, otherwise default to system user
-        user_id = caller.id if caller else 1
+        user_id = caller.id if caller else await _system_actor(db)
 
         state_history = TicketStateHistory(
             id=str(uuid.uuid4()),
@@ -1083,7 +1083,7 @@ async def upsert_alarm(
                 raise HTTPException(status_code=404,
                                     detail="camera is not in the named organisation")
         now = _time.time()
-        actor = caller.id if caller else 1
+        actor = caller.id if caller else await _system_actor(db)
 
         # The active alarm ticket for this (camera, alarm_type) = one not yet
         # resolved/closed. NULL camera (e.g. storage-full) matches NULL.
@@ -1270,6 +1270,14 @@ def _serialize_policy(p, levels, recips_by_level, actions_by_level) -> Dict[str,
                         for a in actions_by_level.get(l.id, [])],
         } for l in levels],
     }
+
+
+async def _system_actor(db) -> int:
+    """Whom to record for something the system did itself: the oldest account.
+
+    The history needs an existing user. It used to be the number 1, so on an
+    installation whose first account had been deleted no alarm could be created."""
+    return (await db.execute(select(func.min(User.id)))).scalar() or 1
 
 
 async def _write_levels(db, policy_id, levels):
