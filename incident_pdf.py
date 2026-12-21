@@ -187,6 +187,10 @@ def build_incident_pdf(
     if t.get("description"):
         _kv(pdf, "Description", t.get("description"))
     _kv(pdf, "Alarm type", t.get("alarm_type"))
+    if t.get("category"):
+        _kv(pdf, "Category", t.get("category"))
+    if t.get("result"):
+        _kv(pdf, "Result", t.get("result"))
     _kv(pdf, "Status", f"{t.get('status') or '—'}"
                        f"{'  (LATCHED — still asserted)' if t.get('is_latched') else ''}")
     _kv(pdf, "Occurred at", _fmt_ts(t.get("last_occurred_at"), tz_name))

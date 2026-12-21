@@ -19,6 +19,8 @@ from sqlalchemy import select, and_, or_, update, func, text, delete, case
 from sqlalchemy.orm import selectinload
 import structlog
 import gateway_assertion
+import alarm_actions
+import alarm_types
 
 # Import shared modules - using installed vms-shared package
 from database import db_manager, get_db, get_db_session, get_redis
@@ -26,7 +28,7 @@ from models import (
     Ticket, TicketComment, TicketStateHistory, AlarmEventLink,
     NotificationLog, AnalyticsProvider, User, Camera, Zone, UserZoneAccess,
     OrgRole, EscalationPolicy, EscalationLevel, EscalationRecipient, EscalationAction,
-    SLAPolicy, ShiftRoster,
+    SLAPolicy, ShiftRoster, TicketOutcome,
     TicketStatus
 )
 import json
@@ -503,92 +505,23 @@ async def _recipients_for_role(db, ticket, role_id):
     return out
 
 
-CAMERA_MANAGEMENT_URL = os.getenv("SERVICE_CAMERA_MANAGEMENT_URL", "http://camera-management:8000")
-
-
-# Longest pulse the engine will hold open itself.
-#
-# A VMS-side pulse is activate-now, release-later, and the "later" only happens
-# if this process is still alive. Keeping the ceiling low bounds how long a
-# relay can stay latched after a restart: a door strike or siren stuck on is a
-# real-world failure, not a UI annoyance. A MONOSTABLE output does not need
-# this at all — the device releases itself after its own DelayTime.
-MAX_PULSE_SECONDS = 60
-
-
-async def _release_relay_after(camera_id: int, token: str, seconds: float, ticket_id: str) -> None:
-    """Drop a relay back to inactive after `seconds`. Fire-and-forget.
-
-    Deliberately not awaited by the caller: the escalation loop must not sit
-    for the length of a pulse, and this is best-effort like the rest of the
-    response path. If the service restarts inside the window the relay stays
-    latched — which is why MAX_PULSE_SECONDS is small and the UI says so.
-    """
-    import httpx
+async def _announce(kind: str, ticket) -> None:
+    """Tell the rest of the system what happened to an alarm: event-management
+    passes it on to MQTT brokers and SNMP managers (its integrations.py).
+    Best-effort: an alarm must not fail because nobody could be told."""
     try:
-        await asyncio.sleep(seconds)
-        url = f"{CAMERA_MANAGEMENT_URL}/cameras/{camera_id}/relay-outputs/{token}"
-        headers = gateway_assertion.identity_headers("0", "administrator", "escalation-engine")
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.post(url, json={"state": "inactive"}, headers=headers)
-            logger.info("relay released after pulse", ticket_id=ticket_id, camera_id=camera_id,
-                        token=token, seconds=seconds, status=r.status_code)
+        r = await get_redis()
+        await r.publish("alarm:lifecycle", json.dumps({
+            "event": kind, "organization_id": ticket.organization_id, "at": _time.time(),
+            "alarm": alarm_actions.summary(ticket)}))
     except Exception as e:
-        logger.warning("relay release failed — output may remain latched",
-                       ticket_id=ticket_id, camera_id=camera_id, token=token, error=str(e))
+        logger.warning("alarm announcement failed", ticket_id=ticket.id, kind=kind, error=str(e))
 
 
-async def _run_response_action(action, ticket) -> None:
-    """Execute a programmed response action (WS4, clause 50.8). Best-effort —
-    swallows all errors so escalation never stalls on an unreachable relay/URL.
-      - actuate_relay: params {output_token, state?, pulse_seconds?} → drive the
-        ticket camera's ONVIF relay output via camera-management
-        (service-identity headers). `pulse_seconds` schedules a release; omit it
-        for a monostable output, which the device releases on its own.
-      - webhook:       params {url} → POST a compact ticket summary."""
-    import httpx
-    params = action.params or {}
-    try:
-        if action.action_type == "actuate_relay":
-            token = params.get("output_token") or params.get("token")
-            if not token or ticket.camera_id is None:
-                logger.warning("actuate_relay skipped: missing output_token or camera", ticket_id=ticket.id)
-                return
-            state = params.get("state", "active")
-            url = f"{CAMERA_MANAGEMENT_URL}/cameras/{ticket.camera_id}/relay-outputs/{token}"
-            headers = gateway_assertion.identity_headers("0", "administrator", "escalation-engine")
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                r = await client.post(url, json={"state": state}, headers=headers)
-                logger.info("actuate_relay fired", ticket_id=ticket.id, camera_id=ticket.camera_id,
-                            token=token, status=r.status_code)
-
-            # Schedule the release only for an activation that asked for one,
-            # and only when the drive itself was accepted — pulsing off a relay
-            # we failed to turn on would just be a spurious second call.
-            try:
-                pulse = float(params.get("pulse_seconds") or 0)
-            except (TypeError, ValueError):
-                pulse = 0.0
-            if pulse > 0 and state in (True, "active", "on", "activate", "1", 1) and r.status_code < 400:
-                pulse = min(pulse, MAX_PULSE_SECONDS)
-                asyncio.create_task(_release_relay_after(
-                    ticket.camera_id, token, pulse, ticket.id))
-        elif action.action_type == "webhook":
-            url = params.get("url")
-            if not url:
-                return
-            payload = {
-                "ticket_id": ticket.id, "ticket_number": ticket.ticket_number,
-                "title": ticket.title, "severity": ticket.severity,
-                "alarm_type": ticket.alarm_type, "camera_id": ticket.camera_id,
-                "escalation_level": ticket.escalation_level,
-            }
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                r = await client.post(url, json=payload)
-                logger.info("webhook fired", ticket_id=ticket.id, url=url, status=r.status_code)
-    except Exception as e:
-        logger.warning("response action failed", action_type=action.action_type,
-                       ticket_id=ticket.id, error=str(e))
+def _note(db, ticket, reason: str, now: float, actor: int) -> None:
+    """A line in the ticket's timeline that is not a change of status."""
+    db.add(TicketStateHistory(id=str(_uuid.uuid4()), ticket_id=ticket.id, from_status=ticket.status,
+                              to_status=ticket.status, changed_by_user_id=actor, reason=reason, changed_at=now))
 
 
 async def _fire_level(db, ticket, level, now):
@@ -645,11 +578,11 @@ async def _fire_level(db, ticket, level, now):
         if a.action_type == "auto_assign" and notified and not ticket.assigned_to_user_id:
             ticket.assigned_to_user_id = min(notified)
             ticket.assigned_at = now
-        elif a.action_type in ("actuate_relay", "webhook"):
-            # WS4 (clause 50.8): programmed response — drive a camera relay
-            # output or hit a webhook when this level fires. Best-effort: a
-            # dead relay/URL must not stall the escalation loop.
-            await _run_response_action(a, ticket)
+        elif a.action_type in alarm_actions.ACTIONS:
+            # Programmed response (WS4, clause 50.8): relay, webhook, PTZ preset,
+            # bookmark, camera settings. What happened — or why not — goes into
+            # the timeline, where the operator handling the alarm can see it.
+            _note(db, ticket, await alarm_actions.run(a, ticket, db), now, await _system_actor(db))
 
     if notified:
         try:
@@ -682,6 +615,8 @@ async def _fire_level(db, ticket, level, now):
         from_status=ticket.status, to_status=ticket.status, changed_by_user_id=await _system_actor(db),
         reason=f"Escalation L{ticket.escalation_level} fired → {len(notified)} recipient(s)",
         changed_at=now))
+    if (ticket.escalation_level or 0) > 1:
+        await _announce("escalated", ticket)
     logger.info("Escalation level fired", ticket_id=ticket.id,
                 level=ticket.escalation_level, recipients=len(notified))
     return notified
@@ -866,6 +801,7 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan
 )
+app.include_router(alarm_types.router)
 
 # ============================================================================
 # HEALTH CHECK
@@ -1021,6 +957,8 @@ async def create_ticket(
             await _start_escalation(db, ticket)
             await db.commit()
 
+        if ticket.alarm_type:
+            await _announce("raised", ticket)
         logger.info("Ticket created",
                    ticket_id=ticket.id,
                    ticket_number=ticket_number,
@@ -1123,6 +1061,7 @@ async def upsert_alarm(
                     reason="Auto-resolved: alarm condition cleared after acknowledgement",
                     changed_at=now))
             await db.commit()
+            await _announce("cleared", existing)
             return {"message": "latch cleared", "ticket_id": existing.id,
                     "status": existing.status, "created": False}
 
@@ -1168,6 +1107,7 @@ async def upsert_alarm(
         # schedule). No-op if no policy matches. Same transaction.
         await _start_escalation(db, ticket)
         await db.commit()
+        await _announce("raised", ticket)
         logger.info("Alarm ticket created", ticket_id=tid, alarm_type=alarm_type, camera_id=camera_id)
         return {"message": "alarm ticket created", "ticket_id": tid,
                 "ticket_number": tnum, "status": "open", "created": True}
@@ -1201,6 +1141,8 @@ async def acknowledge_ticket(
             from_status=old_status, to_status=ticket.status, changed_by_user_id=current_user.id,
             reason=("Re-acknowledged" if already else "Acknowledged"), changed_at=now))
         await db.commit()
+        if ticket.alarm_type and not already:
+            await _announce("acknowledged", ticket)
         return {"message": "acknowledged", "ticket_id": ticket.id,
                 "acknowledged_at": ticket.acknowledged_at, "status": ticket.status}
     except HTTPException:
@@ -2199,6 +2141,8 @@ async def _build_report(ticket_id: str, current_user, db):
                          "actor": who(n.user_id), "detail": detail})
     timeline.sort(key=lambda e: e["ts"] or 0)
 
+    about = await alarm_types.setting_for(db, ticket.alarm_type)
+    outcome = await db.get(TicketOutcome, ticket.id)
     return {
         "generated_at": _time.time(),
         "generated_by": current_user.username,
@@ -2210,6 +2154,7 @@ async def _build_report(ticket_id: str, current_user, db):
             "created_at": ticket.created_at, "resolved_at": ticket.resolved_at,
             "assigned_to": who(ticket.assigned_to_user_id) if ticket.assigned_to_user_id else None,
             "acknowledged_at": ticket.acknowledged_at, "acknowledged_by": who(ticket.acknowledged_by) if ticket.acknowledged_by else None,
+            "category": about.category if about else None, "result": outcome.result if outcome else None,
             "sla_breach": ticket.sla_breach, "detection_count": ticket.detection_count,
             "thumbnail_url": ticket.thumbnail_url, "video_clip_url": ticket.video_clip_url,
         },
@@ -2462,6 +2407,8 @@ async def get_ticket(
             if cam_zone not in zone_ids:
                 raise HTTPException(status_code=404, detail="Ticket not found")
 
+        about = await alarm_types.setting_for(db, ticket.alarm_type)
+        outcome = await db.get(TicketOutcome, ticket.id)
         return {
             "id": ticket.id,
             "ticket_number": ticket.ticket_number,
@@ -2469,6 +2416,10 @@ async def get_ticket(
             "description": ticket.description,
             "severity": ticket.severity,
             "status": ticket.status,
+            # What the site tells whoever handles this kind of alarm to do.
+            "instructions": about.instructions if about else None,
+            "category": about.category if about else None,
+            "result": outcome.result if outcome else None,
             "camera_id": ticket.camera_id,
             "camera_name": ticket.camera.name if ticket.camera else None,
             # The list returns alarm_type and this did not, so anything keyed on
@@ -2598,6 +2549,17 @@ async def update_ticket_status(
         )
         db.add(state_history)
 
+        # How it ended ("False alarm"), chosen from the site's own list.
+        outcome = str(json_data.get("result") or "").strip()[:60]
+        if outcome and new_status in ("resolved", "closed", "false_positive"):
+            row = await db.get(TicketOutcome, ticket.id)
+            if row is None:
+                db.add(TicketOutcome(ticket_id=ticket.id, result=outcome, set_by=current_user.id, set_at=now))
+            else:
+                row.result, row.set_by, row.set_at = outcome, current_user.id, now
+        elif new_status in ("open", "assigned", "in_progress"):
+            await db.execute(delete(TicketOutcome).where(TicketOutcome.ticket_id == ticket.id))
+
         # Record the operator's note, under either spelling (see _status_note).
         note = _status_note(json_data)
         if note:
@@ -2613,6 +2575,9 @@ async def update_ticket_status(
 
         await db.commit()
 
+        if ticket.alarm_type and new_status != old_status:
+            await _announce({"open": "reopened", "assigned": "acknowledged", "in_progress": "acknowledged"}
+                            .get(new_status, new_status), ticket)
         logger.info("Ticket status updated",
                    ticket_id=ticket_id,
                    old_status=old_status,
