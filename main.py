@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException, Depends, Request, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, and_, or_, update, func, text, delete, case
+from sqlalchemy import select, and_, or_, update, func, text, delete, case, BigInteger
 from sqlalchemy.orm import selectinload
 import structlog
 import gateway_assertion
@@ -2118,6 +2118,71 @@ async def get_ticket_stats(
     except Exception as e:
         logger.error("Failed to get ticket stats", error=str(e))
         raise HTTPException(status_code=500, detail="Failed to get ticket stats")
+
+
+@app.get("/api/tickets/trends")
+async def get_ticket_trends(
+    days: int = Query(14, ge=1, le=90),
+    tz_offset_minutes: int = Query(0, ge=-840, le=840),
+    current_user: User = Depends(get_current_user_flexible),
+    db: AsyncSession = Depends(get_db),
+):
+    """Alarm numbers for charts (feature sheet rows 169, 399): per day and
+    severity, per hour of the day, and the busiest alarm types and cameras.
+
+    Days and hours are the viewer's own (tz_offset_minutes east of UTC), so
+    "today" on the chart is the operator's today. Restricted to the caller's
+    zones like every other count. The last day is today so far.
+    """
+    try:
+        off = int(tz_offset_minutes) * 60
+        now = _time.time()
+        today = int((now + off) // 86400)
+        first = today - (days - 1)
+        since = first * 86400 - off
+        zone_ids = await resolve_user_zone_ids(current_user, db)
+        local = func.cast(Ticket.created_at + off, BigInteger)
+
+        def q(*cols):
+            return scope_by_camera_id(
+                select(*cols, func.count()).where(Ticket.created_at >= since), Ticket, zone_ids)
+
+        day_col = func.floor(local / 86400)
+        sev_col = func.lower(Ticket.severity)
+        per_day = {(first + i): {k: 0 for k in ("critical", "high", "medium", "low", "info")}
+                   for i in range(days)}
+        for d, sev, n in (await db.execute(q(day_col, sev_col).group_by(day_col, sev_col))).all():
+            row = per_day.get(int(d))
+            if row is not None:
+                row[sev if sev in row else "info"] += int(n)
+
+        hour_col = func.floor(func.mod(local, 86400) / 3600)
+        hours = [0] * 24
+        for h, n in (await db.execute(q(hour_col).group_by(hour_col))).all():
+            if h is not None and 0 <= int(h) < 24:
+                hours[int(h)] += int(n)
+
+        types = (await db.execute(
+            q(Ticket.alarm_type).group_by(Ticket.alarm_type).order_by(func.count().desc()).limit(8))).all()
+        cams = (await db.execute(
+            q(Ticket.camera_id).where(Ticket.camera_id.isnot(None))
+            .group_by(Ticket.camera_id).order_by(func.count().desc()).limit(8))).all()
+        names = {}
+        if cams:
+            names = {cid: name for cid, name in (await db.execute(text(
+                "SELECT id, name FROM cameras WHERE id = ANY(:ids)"), {"ids": [c[0] for c in cams]})).all()}
+        return {
+            "days": [{"day": d * 86400 - off, **counts} for d, counts in sorted(per_day.items())],
+            "hours": hours,
+            "by_type": [{"alarm_type": t or "other", "count": int(n)} for t, n in types],
+            "by_camera": [{"camera_id": c, "camera_name": names.get(c) or f"Camera {c}", "count": int(n)}
+                          for c, n in cams],
+            "total": sum(sum(c.values()) for c in per_day.values()),
+            "since": since, "until": now,
+        }
+    except Exception as e:
+        logger.error("Failed to get ticket trends", error=str(e))
+        raise HTTPException(status_code=500, detail="Failed to get alarm numbers")
 
 
 async def _build_report(ticket_id: str, current_user, db):
